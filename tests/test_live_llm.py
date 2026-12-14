@@ -55,6 +55,17 @@ class LiveLLMTests(unittest.TestCase):
                             t.result["data"]["action"] == "complete" for t in result.traces))
         self.assertEqual([i["completed"] for i in self.store.list_todos(self.sid, 0)], [True])
 
+    def test_explicit_copies_with_polite_prefix(self):
+        for text in ("请添加两条相同的待办，标题是喝水", "麻烦帮我创建两条相同的待办，标题是喝水"):
+            with self.subTest(text=text):
+                self.sid = self.store.create_session("同名待办")
+                result = self.ask(text)
+                adds = [t for t in result.traces if t.call.name == "todo" and not t.error
+                        and t.result["data"]["action"] == "add"]
+                self.assertEqual(len(adds), 2, result.answer)
+                self.assertEqual([i["title"] for i in self.store.list_todos(self.sid, 0)], ["喝水", "喝水"])
+                self.assertRegex(result.answer, r"[两二2]")
+
     def test_session_isolation(self):
         self.ask("添加一条待办，题目是写周报。")
         self.assertTrue(self.store.list_todos(self.sid, 0))

@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 from mini_agent.model import ChatCompletionsModel, ModelResponse, encode_json
-from mini_agent.runtime import Runtime
+from mini_agent.runtime import Runtime, requested_copies
 from mini_agent.storage import Store
 from mini_agent.tools import make_registry
 from test_http_cli import completion
@@ -59,6 +59,60 @@ class LimitTests(unittest.TestCase):
         self.assertEqual(len(self.items()), 2)
         self.assertEqual(result.traces[-1].result["error"]["code"], "duplicate_todo")
 
+    def test_same_title_for_both_request_phrasings(self):
+        for text in ("请添加两条相同的待办，标题是喝水", "麻烦帮我创建两条相同的待办，标题是喝水"):
+            with self.subTest(text=text):
+                self.sid = self.store.create_session("独立样本")
+                result = self.run_script(ModelResponse(calls=(add(1, "喝水"), add(2, "喝水"))),
+                                         ModelResponse("已添加两条"), text=text)
+                self.assertTrue(result.completed)
+                self.assertEqual(len(result.stats.attempts), 2)
+                self.assertEqual([t.error for t in result.traces], [None, None])
+                self.assertEqual([(i["id"], i["title"]) for i in self.items()], [(1, "喝水"), (2, "喝水")])
+
+    def test_copy_limit_across_steps(self):
+        result = self.run_script(ModelResponse(calls=(add(1, " 喝水 "),)),
+                                 ModelResponse(calls=(add(2, "喝水"), add(3, "喝水"))),
+                                 ModelResponse("完成"), text="帮我新增 2 条一样的待办，标题为喝水。")
+        self.assertEqual(len(self.items()), 2)
+        self.assertEqual([t.result["ok"] for t in result.traces], [True, True, False])
+        self.assertEqual(result.traces[-1].result["error"]["code"], "duplicate_todo")
+
+    def test_no_repeat_permission_for_ambiguous_requests(self):
+        for text in ("记咖啡，不要添加两条相同的待办", "两条相同的待办是什么意思",
+                     "请添加两条相同的待办吗", "请添加两条相同的待办",
+                     "不要添加两条相同的待办，标题是喝水", "如果添加两条相同的待办，标题是喝水",
+                     "添加两条相同的待办，标题是喝水？", "请添加两条相同的待办，标题是喝水，改为三条",
+                     "添加两条相同的待办，改为三条，标题是喝水", "添加两条相同的待办，标题是  ",
+                     "添加两条相同的待办，标题是喝水改成三条", "添加两条相同的待办，标题是喝水是什么意思"):
+            with self.subTest(text=text):
+                self.assertIsNone(requested_copies(text))
+
+    def test_repeat_permission_is_title_specific(self):
+        calls = (add(1, "喝水"), add(2, "买菜"), add(3, "喝水"), add(4, "买菜"))
+        result = self.run_script(ModelResponse(calls=calls), ModelResponse("完成"),
+                                 text="请添加两条相同的待办，标题是喝水")
+        self.assertEqual([i["title"] for i in self.items()], ["喝水", "买菜", "喝水"])
+        self.assertEqual(result.traces[-1].result["error"]["code"], "duplicate_todo")
+
+    def test_copy_retry_duplicate_id_and_next_turn(self):
+        text = "麻烦帮我创建两条相同的待办，标题是喝水"
+        result = self.http(completion(tool_calls=(add("x", "喝水"), add("y", "喝水"))),
+                           TimeoutError(), completion(tool_calls=(add("x", "喝水"),)), text=text)
+        self.assertEqual(result.stats.retries, 1)
+        self.assertIn("ID 重复", result.answer)
+        self.assertEqual(len(self.items()), 2)
+        self.assertEqual(len(result.traces), 2)
+        self.run_script(ModelResponse(calls=(add("x", "喝水"),)), ModelResponse("完成"), text="再记一次喝水")
+        self.assertEqual(len(self.items()), 3)
+
+    def test_count_does_not_generate_extra_calls(self):
+        result = self.run_script(ModelResponse(calls=(add(1, "喝水"),)), ModelResponse("已添加一条"),
+                                 text="请添加两条相同的待办，标题是喝水")
+        self.assertEqual(len(self.items()), 1)
+        self.assertEqual(len(result.traces), 1)
+        self.assertIn("一条", result.answer)
+
     def test_duplicate_call_id_stops_second_batch(self):
         result = self.run_script(ModelResponse(calls=(add("x"),)),
                                  ModelResponse(calls=(add("y", "茶"), add("x", "水"))))
@@ -83,7 +137,7 @@ class LimitTests(unittest.TestCase):
                         text="记咖啡，不要添加两条相同的待办")
         self.assertEqual(len(self.items()), 1)
 
-    def http(self, *replies, **limits):
+    def http(self, *replies, text="测试", **limits):
         model = ChatCompletionsModel("http://127.0.0.1/v1", "fake", "")
         model.opener = Mock()
         model.opener.open.side_effect = [
@@ -93,7 +147,7 @@ class LimitTests(unittest.TestCase):
         ]
         self.opener = model.opener
         with patch("mini_agent.runtime.sleep") as self.wait:
-            return Runtime(model, self.store, make_registry(self.store), **limits).run_turn(self.sid, "测试")
+            return Runtime(model, self.store, make_registry(self.store), **limits).run_turn(self.sid, text)
 
     def test_503_then_success(self):
         result = self.http(503, completion("ok"))

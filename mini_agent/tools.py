@@ -49,7 +49,8 @@ class ToolRegistry:
         ]
 
     def execute(self, session_id: int, call: ToolCall, *,
-                added: dict[str, list[int]] | None = None, copies: int = 1) -> Message:
+                added: dict[str, list[int]] | None = None,
+                copy_request: tuple[str, int] | None = None) -> Message:
         tool = self._tools.get(call.name)
         if tool is None:
             raise ToolError("unknown_tool", "工具未注册。请使用提供的工具。")
@@ -59,8 +60,10 @@ class ToolRegistry:
             raise ToolError("invalid_arguments", "参数需要是有效的 JSON 对象。") from None
         validate_arguments(arguments, tool.schema)
         if added is not None and call.name == "todo" and arguments["action"] == "add":
-            ids = added.get(arguments.get("title", "").strip(), [])
-            if len(ids) >= copies:
+            title = arguments.get("title", "").strip()
+            ids = added.get(title, [])
+            limit = copy_request[1] if copy_request and copy_request[0] == title else 1
+            if len(ids) >= limit:
                 raise ToolError("duplicate_todo", f"本轮已新增该待办 #{ids[-1]}，未重复保存。")
         return tool.handler(session_id, arguments)
 

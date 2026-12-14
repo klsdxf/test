@@ -73,18 +73,26 @@ class TurnResult:
     stats: TurnStats
 
 
-def requested_copies(text: str) -> int:
-    # Only an explicit user count can relax the per-title write guard.
-    match = re.match(
-        r"\s*(?:请)?(?:帮我|给我)?(?:添加|新增|创建|记下|记)?\s*"
-        r"(\d{1,3}|[二两三四五六七八九十])\s*条\s*(?:完全)?(?:相同|一样|重复)的?待办", text,
-    )
+COPY_REQUEST = re.compile(
+    r"(?:(?:请|麻烦)\s*)?(?:(?:帮我|给我)\s*)?(?:添加|新增|创建|记下|记)\s*"
+    r"(?P<count>\d{1,3}|[二两三四五六七八九十])\s*条\s*(?:完全)?(?:相同|一样|重复)的?待办"
+    r"\s*(?:[,，]\s*)?标题\s*[是为](?P<title>[^，,。！？?!；;\r\n]+)[。！!]?"
+)
+
+
+def requested_copies(text: str) -> tuple[str, int] | None:
+    """Only a single explicit instruction can relax the limit for one title."""
+    match = COPY_REQUEST.fullmatch(text.strip())
     if not match:
-        return 1
-    count = match[1]
-    if count.isdigit():
-        return max(1, int(count))
-    return "零一二三四五六七八九十".index(count.replace("两", "二"))
+        return None
+    title = match["title"].strip()
+    raw = match["count"].replace("两", "二")
+    count = int(raw) if raw.isdigit() else "零一二三四五六七八九十".index(raw)
+    if count < 2 or not title or title.endswith(("吗", "呢", "么", "是什么意思")):
+        return None
+    if re.search(r"(?:改为|改成|改到|只要|还是)\s*[\d一二两三四五六七八九十]+\s*条", title):
+        return None
+    return title, count
 
 
 def batch_signature(traces: list[ToolTrace]) -> list[tuple]:
@@ -153,7 +161,7 @@ class Runtime:
         traces: list[ToolTrace] = []
         seen_ids: set[str] = set()
         added: dict[str, list[int]] = {}
-        copies = requested_copies(text)
+        copy_request = requested_copies(text)
         previous_batch = []
         repeats = 0
         completed = False
@@ -194,7 +202,7 @@ class Runtime:
                 self.store.save_assistant(turn_id, assistant, response.reasoning_summary)
                 current.append(assistant)
                 for call in response.calls:
-                    trace = self._execute_tool(session_id, turn_id, step, call, added, copies)
+                    trace = self._execute_tool(session_id, turn_id, step, call, added, copy_request)
                     traces.append(trace)
                     if call.name == "todo" and not trace.error:
                         data = trace.result["data"]
@@ -222,7 +230,7 @@ class Runtime:
 
     def _execute_tool(
         self, session_id: int, turn_id: int, step: int, call: ToolCall,
-        added: dict[str, list[int]], copies: int,
+        added: dict[str, list[int]], copy_request: tuple[str, int] | None,
     ) -> ToolTrace:
         started = perf_counter()
 
@@ -235,7 +243,7 @@ class Runtime:
         try:
             with self.store.db:
                 try:
-                    data = self.tools.execute(session_id, call, added=added, copies=copies)
+                    data = self.tools.execute(session_id, call, added=added, copy_request=copy_request)
                 except ToolError:
                     raise
                 except Exception:
