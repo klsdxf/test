@@ -10,10 +10,30 @@ from .storage import Store
 
 MAX_SUMMARY = 2400
 LIMITS = {"topics": 6, "actions": 10, "preferences": 4, "facts": 6}
-STATEMENT = re.compile(
-    r"(?:(项目代号|项目名称|我的名字)\s*(?:是|为|叫|[:：])|(我叫|我喜欢|我偏好|我希望))"
-    r"\s*([^，。！？?!；;\n]{1,80})"
+CLAUSE = re.compile(r"([^，,。！？?!；;\n]+)([？?]?)")
+FACT = re.compile(r"(?:(项目代号|项目名称|我的名字)\s*(?:是|为|叫|改为|改成|[:：])|我叫)")
+PREFERENCE = re.compile(r"(我喜欢|我偏好|我希望)\s*([^，,。！？?!；;\n]{1,80})")
+UNCERTAIN_PREFIX = re.compile(
+    r"请问|想问|你还?记得|还记得|你知道|是否|是不是|如果|假如|假设|要是|比如|例如|不要|不是|别把|别将"
 )
+QUESTION_VALUE = re.compile(
+    r"^(?:啥|什么|哪个|哪一|哪些|哪里|哪儿|哪位|哪种|哪$|多少|谁|怎么|不是|不确定|可能|也许)|[吗么呢]$"
+)
+
+
+def extract_fact_updates(text: str) -> list[tuple[str, str]]:
+    """Accept assertions in order, keeping questions local to their clause."""
+    updates = []
+    for part in CLAUSE.finditer(text):
+        clause, question_mark = part.groups()
+        match = FACT.search(clause)
+        if not match or question_mark or UNCERTAIN_PREFIX.search(clause[:match.start()]):
+            continue
+        value = clause[match.end():].strip()
+        if not 1 <= len(value) <= 80 or QUESTION_VALUE.search(value):
+            continue
+        updates.append((match[1] or "我的名字", value))
+    return updates
 
 
 def excerpt(text: str, size: int = 160) -> str:
@@ -70,15 +90,14 @@ def merge(summary: dict, status: str, turn: list[Message]) -> None:
         del values[:-LIMITS[kind]]
 
     text = turn[0]["content"]
-    for match in STATEMENT.finditer(text):
-        key, value = match[1] or match[2], match[3].strip()
-        if not value or value.startswith(("什么", "哪", "多少", "谁")) or text[match.end():].startswith(("？", "?")):
-            continue
-        kind = "preferences" if key in ("我喜欢", "我偏好", "我希望") else "facts"
-        if kind == "facts":
-            key = "我的名字" if key == "我叫" else key
-            summary[kind] = [v for v in summary.get(kind, []) if not v.startswith(key + "=")]
-        add(kind, key + "=" + value.strip())
+    for key, value in extract_fact_updates(text):
+        summary["facts"] = [v for v in summary.get("facts", []) if not v.startswith(key + "=")]
+        add("facts", key + "=" + value)
+    for match in PREFERENCE.finditer(text):
+        value = match[2].strip()
+        if (value and not value.startswith(("什么", "哪", "多少", "谁", "啥"))
+                and not text.startswith(("？", "?"), match.end())):
+            add("preferences", match[1] + "=" + value)
     for action in actions(turn):
         add("actions", action)
     topic = excerpt(text)

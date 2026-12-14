@@ -70,12 +70,24 @@ class LiveLLMTests(unittest.TestCase):
                             for t in result.traces))
         self.assertRegex(result.answer, "零|0")
 
-    def test_compressed_fact(self):
-        self.ask("请记住项目代号是青鸟。")
-        for i in range(8):
+    def append_filler(self, count):
+        for i in range(count):
             turn = self.store.start_turn(self.sid, {"role": "user", "content": f"记录序号 {i}"})
             self.store.save_assistant(turn, {"role": "assistant", "content": "已读"}, None,
                                       status="completed")
+
+    def test_compressed_fact(self):
+        self.ask("请记住项目代号是青鸟。")
+        self.append_filler(8)
         result = self.ask("之前说的项目代号是什么？")
         self.assertGreater(result.stats.summary_chars, 0)
         self.assertIn("青鸟", result.answer)
+
+    def test_colloquial_question_after_compression(self):
+        self.runtime = Runtime(self.runtime.model, self.store, make_registry(self.store), recent_turns=2)
+        self.ask("项目代号是银杏")
+        self.ask("项目代号是啥")
+        self.append_filler(10)
+        result = self.ask("最早说的项目代号是什么？")
+        self.assertIn("项目代号=银杏", self.store.memory(self.sid)[1]["facts"])
+        self.assertIn("银杏", result.answer)

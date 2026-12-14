@@ -31,6 +31,60 @@ class MemoryTests(unittest.TestCase):
         self.store.save_assistant(turn, {"role": "assistant", "content": "已读"}, None,
                                   status="completed")
 
+    def compressed_facts(self, *inputs):
+        self.sid = self.store.create_session("独立样本")
+        for text in inputs:
+            self.append(text)
+        self.append("第一轮闲聊")
+        last = self.append("第二轮闲聊")
+        self.memory.compact(self.sid, last + 1)
+        return self.store.memory(self.sid)[1].get("facts", [])
+
+    def test_colloquial_questions_leave_fact_unchanged(self):
+        for question in ("项目代号是啥", "项目代号是啥？", "项目代号是什么", "项目代号是哪个",
+                         "项目代号是白鹭吗", "请问项目代号是白鹭", "你记得项目代号是白鹭",
+                         "如果项目代号是白鹭", "项目代号是不是白鹭", "项目代号是不确定的",
+                         "项目代号是白鹭 ?", "假设项目代号为白鹭", "别把项目代号改为白鹭"):
+            with self.subTest(question=question):
+                self.assertEqual(self.compressed_facts("项目代号是银杏", question), ["项目代号=银杏"])
+
+    def test_mixed_statement_and_question(self):
+        facts = self.compressed_facts("项目代号是银杏", "我叫小桐，项目代号是啥")
+        self.assertCountEqual(facts, ["我的名字=小桐", "项目代号=银杏"])
+
+    def test_fact_corrections_replace_only_matching_key(self):
+        for text, value in (("项目代号是白鹭", "白鹭"), ("项目代号改为白鹭", "白鹭"),
+                            ("项目代号是哪吒", "哪吒"), ("项目代号是青鸟。项目代号改为蓝鲸", "蓝鲸")):
+            with self.subTest(text=text):
+                facts = self.compressed_facts("项目代号是银杏，我叫小桐", text)
+                self.assertCountEqual(facts, ["我的名字=小桐", "项目代号=" + value])
+
+    def test_question_alone_creates_no_fact(self):
+        self.assertEqual(self.compressed_facts("项目代号是啥"), [])
+
+    def test_follow_up_after_eviction_and_restart(self):
+        other = self.store.create_session("B")
+        model = ScriptedModel(*[ModelResponse("已读") for _ in range(13)])
+        runtime = Runtime(model, self.store, make_registry(self.store), recent_turns=2)
+        for text in ["项目代号是银杏", "项目代号是啥"] + [f"闲聊{i}" for i in range(10)]:
+            self.assertTrue(runtime.run_turn(self.sid, text).completed)
+        self.store.close()
+        store = Store(self.path)
+        self.addCleanup(store.close)
+        runtime = Runtime(model, store, make_registry(store), recent_turns=2)
+        result = runtime.run_turn(self.sid, "回忆一下最初的代号")
+        self.assertTrue(result.completed)
+        self.assertEqual(len(model.requests), 13)
+        self.assertFalse(result.traces)
+        system = model.requests[-1][0][0]["content"]
+        self.assertIn("项目代号=银杏", system)
+        self.assertNotIn("项目代号=啥", system)
+        before = store.memory(self.sid)
+        self.assertEqual(before[1]["facts"], ["项目代号=银杏"])
+        runtime.memory.compact(self.sid, result.stats.turn_id + 1)
+        self.assertEqual(store.memory(self.sid), before)
+        self.assertEqual(store.memory(other), (0, {}))
+
     def test_500_turns_bounded_read_after_backfill(self):
         # Seed a legacy history in one transaction, then migrate in bounded batches.
         with self.store.db:
